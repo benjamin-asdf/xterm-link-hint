@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# xterm printerCommand: reads screen dumps ended by a form feed from stdin and
+# offers the URLs and existing file paths on them with hint labels in dmenu.
+# Label + Enter opens the target (URL in qutebrowser, file:line in emacsclient),
+# label + Shift+Enter copies it to the clipboard.
+#
+# XTERM_LINK_HINT_MENU replaces the menu command (default "dmenu -l 20").
+#
+# .Xresources:
+#   XTerm*printerCommand: xterm-link-hint
+#   XTerm.vt100.translations: ... Ctrl Shift <Key>L: print(noAttrs,noNewLine,FormFeed)
+
+KEYS=(a s d f g h j k l q w e r t y u i o p z x c v b n m)
+
+labels() {
+    local n=$1 i j
+    if ((n <= ${#KEYS[@]})); then
+        printf '%s\n' "${KEYS[@]:0:n}"
+    else
+        for i in "${KEYS[@]}"; do for j in "${KEYS[@]}"; do echo "$i$j"; done; done | head -n "$n"
+    fi
+}
+
+xterm_pid() {
+    local pid=$$
+    while ((pid > 1)); do
+        [[ $(cat /proc/$pid/comm 2>/dev/null) == xterm ]] && { echo "$pid"; return; }
+        pid=$(awk '{print $4}' /proc/$pid/stat 2>/dev/null) || return
+    done
+}
+
+terminal_cwd() {
+    local xt shell fg
+    xt=$(xterm_pid) && [[ -n $xt ]] || { pwd; return; }
+    shell=$(ps -o pid=,tty= --ppid "$xt" | awk '$2 != "?" {print $1; exit}')
+    [[ -n $shell ]] || { pwd; return; }
+    fg=$(awk '{print $8}' /proc/"$shell"/stat 2>/dev/null)
+    readlink /proc/"$fg"/cwd 2>/dev/null || readlink /proc/"$shell"/cwd 2>/dev/null || pwd
+}
+
+# Prints "url US url US shown" and "file US path US line US col US shown" (US = \x1f),
+# bottom of the screen first, duplicates dropped.
+targets() {
+    CWD=$1 perl -e '
+        my $cwd = $ENV{CWD};
+        my $url_re = qr{(?:https?|ftp|file)://[^\s<>"`{}|\\^\[\]]+};
+        my @lines = split /\n/, do { local $/; <STDIN> };
+        my %seen;
+        sub resolve {
+            my ($p) = @_;
+            $p =~ s{^~(?=/|$)}{$ENV{HOME}};
+            my @try = ($p);
+            push @try, $1 if $p =~ m{^[ab]/(.+)};
+            for my $t (@try) {
+                my $abs = $t =~ m{^/} ? $t : "$cwd/$t";
+                return $abs if -e $abs;
+            }
+            return;
+        }
+        for my $line (reverse @lines) {
+            my @found;
+            while ($line =~ m{$url_re}g) {
+                my ($u, $pos) = ($&, $-[0]);
+                1 while $u =~ s/[.,;:!?\x27>]+$//
+                    or ($u =~ /\)$/ and ($u =~ tr/(//) < ($u =~ tr/)//) and chop $u);
+                push @found, [$pos, "url\x1f$u\x1f$u", $u];
+            }
+            (my $rest = $line) =~ s{$url_re}{" " x length $&}ge;
+            while ($rest =~ m{(?<![\w/.~\@+-])((?:~|\.{1,2})?/?[\w.\@+-]+(?:/[\w.\@+-]*)*)(?::(\d+))?(?::(\d+))?}g) {
+                my ($p, $l, $c, $pos, $shown) = ($1, $2 // "", $3 // "", $-[0], $&);
+                next unless $p =~ m{[/.]} and $p =~ /\w/;
+                my $abs = resolve($p);
+                if (!defined $abs and $p =~ s/[.,;:]+$//) { $abs = resolve($p); $shown =~ s/[.,;:]+$// }
+                next unless defined $abs;
+                push @found, [$pos, "file\x1f$abs\x1f$l\x1f$c\x1f$shown", "$abs:$l"];
+            }
+            for my $f (sort { $a->[0] <=> $b->[0] } @found) {
+                print "$f->[1]\n" unless $seen{$f->[2]}++;
+            }
+        }'
+}
+
+qutebrowser_open() {
+    local sock
+    sock=$(ls "${XDG_RUNTIME_DIR:-/run/user/$UID}"/qutebrowser/ipc-* 2>/dev/null | head -1)
+    [[ -S $sock ]] && python3 -I -c '
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+s.sendall((json.dumps({"args": [sys.argv[2]], "target_arg": None, "protocol_version": 1}) + "\n").encode())
+s.close()' "$sock" "$1" 2>/dev/null
+}
+
+open_url() {
+    qutebrowser_open "$1" || setsid -f xdg-open "$1" >/dev/null 2>&1
+}
+
+open_file() {
+    local path=$1 line=$2 col=$3
+    if [[ -n $line ]]; then
+        emacsclient -n "+$line${col:+:$col}" "$path"
+    else
+        emacsclient -n "$path"
+    fi >/dev/null 2>&1
+    emacsclient -n --eval '(select-frame-set-input-focus (selected-frame))' >/dev/null 2>&1
+}
+
+pick() {
+    local page=$1 rows labs n choice label idx kind target line col
+    mapfile -t rows < <(printf '%s' "$page" | targets "$(terminal_cwd)")
+    n=${#rows[@]}
+    ((n == 0)) && { notify-send -t 1500 "xterm-link-hint" "no links on screen" 2>/dev/null; return; }
+    mapfile -t labs < <(labels "$n")
+    choice=$(paste -d' ' <(printf '%s\n' "${labs[@]}") <(printf '%s\n' "${rows[@]}" | awk -F'\x1f' '{print $NF}') |
+        bash -c "${XTERM_LINK_HINT_MENU:-dmenu -l 20} -p link") || return
+    label=${choice%% *}
+    for idx in "${!labs[@]}"; do [[ ${labs[$idx]} == "$label" ]] && break; done
+    [[ ${labs[$idx]} == "$label" ]] || return
+    IFS=$'\x1f' read -r kind target line col _ <<< "${rows[$idx]}"
+    [[ -z $target ]] && return
+    if [[ $choice != *" "* ]]; then
+        [[ $kind == file && -n $line ]] && target="$target:$line"
+        printf '%s' "$target" | xclip -selection clipboard
+        notify-send -t 1500 "copied" "$target" 2>/dev/null
+    elif [[ $kind == url ]]; then
+        open_url "$target"
+    else
+        open_file "$target" "$line" "$col"
+    fi
+}
+
+while IFS= read -r -d $'\f' page || [[ -n $page ]]; do
+    pick "$page" &
+done

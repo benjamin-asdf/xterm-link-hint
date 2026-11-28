@@ -1,0 +1,15 @@
+$ git log --oneline -3
+3f2c1ab Label targets bottom first
+9e81d02 Resolve paths against the foreground process
+1a7c4e0 First version
+
+> where does the menu get the targets from?
+
+* The script reads the screen from xterm's printer pipe and pulls out two kinds of
+  targets in ./xterm-link-hint:41. URLs are trimmed of trailing punctuation, so
+  (https://en.wikipedia.org/wiki/Xterm) keeps its own brackets but loses ours.
+  File paths are only kept when they exist, e.g. README.md or ~/.Xresources, and
+  a line number like screenshots/take.sh:12:3 is passed on to emacsclient.
+
+  Docs: https://invisible-island.net/xterm/manpage/xterm.html
+  Idea: https://github.com/noctuid/link-hint.el
