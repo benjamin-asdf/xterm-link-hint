@@ -7,7 +7,7 @@
 Press `Ctrl+Shift+L`. dmenu lists every URL and every existing file path on the screen, each with a label (`a s d f …`, newest output first).
 
 - label + `Enter` opens it: URLs in the browser, files in Emacs at `file:line:col`
-- label + `Shift+Enter` copies it to the clipboard
+- label + `Shift+Enter` copies it to the clipboard, or, with `XTERM_LINK_HINT_ACT` set, hands it to your own action menu (run as `CMD -t url|file` with the target on stdin and `PICK_LINE`/`PICK_COL` set)
 
 Relative paths resolve against the working directory of the program in the foreground of that terminal, and only paths that exist are listed.
 

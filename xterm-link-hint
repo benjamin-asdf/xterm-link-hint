@@ -2,9 +2,11 @@
 # xterm printerCommand: reads screen dumps ended by a form feed from stdin and
 # offers the URLs and existing file paths on them with hint labels in dmenu.
 # Label + Enter opens the target (URL in qutebrowser, file:line in emacsclient),
-# label + Shift+Enter copies it to the clipboard.
+# label + Shift+Enter copies it to the clipboard, or runs XTERM_LINK_HINT_ACT.
 #
 # XTERM_LINK_HINT_MENU replaces the menu command (default "dmenu -l 20").
+# XTERM_LINK_HINT_ACT, when set, is run as "CMD -t TYPE" (TYPE url or file)
+# with the target on stdin and PICK_LINE/PICK_COL in the environment.
 #
 # .Xresources:
 #   XTerm*printerCommand: xterm-link-hint
@@ -38,7 +40,7 @@ terminal_cwd() {
     readlink /proc/"$fg"/cwd 2>/dev/null || readlink /proc/"$shell"/cwd 2>/dev/null || pwd
 }
 
-# Prints "url US url US shown" and "file US path US line US col US shown" (US = \x1f),
+# Prints "url US url US US US shown" and "file US path US line US col US shown" (US = \x1f),
 # bottom of the screen first, duplicates dropped.
 targets() {
     CWD=$1 perl -e '
@@ -63,7 +65,7 @@ targets() {
                 my ($u, $pos) = ($&, $-[0]);
                 1 while $u =~ s/[.,;:!?\x27>]+$//
                     or ($u =~ /\)$/ and ($u =~ tr/(//) < ($u =~ tr/)//) and chop $u);
-                push @found, [$pos, "url\x1f$u\x1f$u", $u];
+                push @found, [$pos, "url\x1f$u\x1f\x1f\x1f$u", $u];
             }
             (my $rest = $line) =~ s{$url_re}{" " x length $&}ge;
             while ($rest =~ m{(?<![\w/.~\@+-])((?:~|\.{1,2})?/?[\w.\@+-]+(?:/[\w.\@+-]*)*)(?::(\d+))?(?::(\d+))?}g) {
@@ -105,6 +107,17 @@ open_file() {
     emacsclient -n --eval '(select-frame-set-input-focus (selected-frame))' >/dev/null 2>&1
 }
 
+act_on() {
+    local kind=$1 target=$2 line=$3 col=$4
+    if [[ -n ${XTERM_LINK_HINT_ACT:-} ]]; then
+        printf '%s' "$target" | PICK_LINE=$line PICK_COL=$col bash -c "$XTERM_LINK_HINT_ACT -t $kind"
+        return
+    fi
+    [[ $kind == file && -n $line ]] && target="$target:$line"
+    printf '%s' "$target" | xclip -selection clipboard
+    notify-send -t 1500 "copied" "$target" 2>/dev/null
+}
+
 pick() {
     local page=$1 rows labs n choice label idx kind target line col
     mapfile -t rows < <(printf '%s' "$page" | targets "$(terminal_cwd)")
@@ -119,9 +132,7 @@ pick() {
     IFS=$'\x1f' read -r kind target line col _ <<< "${rows[$idx]}"
     [[ -z $target ]] && return
     if [[ $choice != *" "* ]]; then
-        [[ $kind == file && -n $line ]] && target="$target:$line"
-        printf '%s' "$target" | xclip -selection clipboard
-        notify-send -t 1500 "copied" "$target" 2>/dev/null
+        act_on "$kind" "$target" "$line" "$col"
     elif [[ $kind == url ]]; then
         open_url "$target"
     else
